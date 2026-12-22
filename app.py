@@ -19,8 +19,15 @@ import uvicorn
 
 # Resolve the application folder, regardless of the current working directory.
 ROOT = Path(__file__).resolve().parent
-# Store wallet state in an SQLite database alongside this script.
-DB = ROOT / 'skalper.sqlite3'
+# Supported USDT spot markets. Preserve the legacy BTC database.
+SYMBOLS = ('BTCUSDT','ETHUSDT','LINKUSDT','SOLUSDT','XRPUSDT','DOGEUSDT','HYPEUSDT')
+ACTIVE_SYMBOL = 'BTCUSDT'
+MARKET_EPOCH = 0
+
+
+def db_path(symbol):
+    if symbol not in SYMBOLS: raise ValueError('Unsupported instrument')
+    return ROOT / ('skalper.sqlite3' if symbol=='BTCUSDT' else f'skalper_{symbol}.sqlite3')
 # Public Bybit Global API base URL; no credentials or order endpoints are used.
 API = 'https://api.bybit.com'
 # Simulation assumptions: 0.1% fee per side, 0.02% adverse slippage per side, 25% of available cash allocated per entry.
@@ -36,16 +43,16 @@ market = {'bid': 0, 'ask': 0, 'time': 0, 'error': 'Oczekiwanie na dane', 'charts
 
 
 # PERSISTENCE: save one wallet, keyed by strategy and timeframe. Its complete state is serialized as JSON.
-def save(key, p):
-    # Open a SQLite connection; the context manager commits the transaction on successful exit.
-    with sqlite3.connect(DB) as con:
+def save(key, p, symbol=None):
+    # Explicit symbol during loading; live saves occur under LOCK.
+    with sqlite3.connect(db_path(symbol or ACTIVE_SYMBOL)) as con:
         # Insert a new wallet row or replace the existing row with the same primary key. SQL placeholders bind values safely.
         con.execute('INSERT OR REPLACE INTO wallets VALUES (?,?)', (key, json.dumps(p)))
 
 
 # Load persisted wallets, creating missing ones on first launch.
-def load():
-    with sqlite3.connect(DB) as con:
+def load(symbol):
+    with sqlite3.connect(db_path(symbol)) as con:
         # Create the storage table if it does not already exist.
         con.execute('CREATE TABLE IF NOT EXISTS wallets (id TEXT PRIMARY KEY, data TEXT)')
         # Read all rows into a dictionary keyed by wallet ID.
@@ -66,19 +73,20 @@ def load():
             p['status'] = 'stopping' if p['pos'] else 'off'
             # Register the wallet in memory and persist its initialized state.
             result[key] = p
-            save(key, p)
+            save(key, p, symbol)
     # Return all eight independent wallets.
     return result
 
 
 # Initialize persistent wallet state when the Python module is loaded.
-wallets = load()
+wallets = load(ACTIVE_SYMBOL)
 
 
 # MARKET DATA: call a public Bybit V5 market endpoint. Extra keyword arguments become query parameters.
-def api(path, **params):
-    # Restrict requests to BTCUSDT spot; build the endpoint URL with URL-encoded parameters.
-    url = API + '/v5/market/' + path + '?' + urlencode(dict(category='spot', symbol='LINKUSDT', **params))
+def api(path, symbol, **params):
+    # Every request uses an explicit, validated instrument snapshot.
+    if symbol not in SYMBOLS: raise ValueError('Unsupported instrument')
+    url = API + '/v5/market/' + path + '?' + urlencode(dict(category='spot', symbol=symbol, **params))
     # Send the GET request with a custom user agent and an eight-second timeout.
     with urlopen(Request(url, headers={'User-Agent': 'PaperScalper/0.1'}), timeout=8) as response:
         # Decode the response body from JSON into Python objects.
@@ -92,9 +100,9 @@ def api(path, **params):
 
 
 # Request historical candles for the selected timeframe (in minutes).
-def candles(interval):
+def candles(interval,symbol):
     # Fetch up to 300 recent candles to provide indicator warm-up history.
-    data = api('kline', interval=str(interval), limit=300)
+    data = api('kline', symbol, interval=str(interval), limit=300)
     # Use the exchange response timestamp in milliseconds to determine candle completion.
     now = int(data['time'])
     # Keep only closed candles and sort from oldest to newest. Each row is [start_ms, open, high, low, close, volume].
@@ -396,9 +404,9 @@ BT_LIMIT=120000
 BT_TARGET=100
 BT_SPREAD=.0001  # Assumed full bid/ask spread, 0.01%, not historical L1 data.
 BT_LOCK=threading.Lock()
-BT_RUNNING=False
-BT_RESULTS={}
-BT_PROGRESS={}
+# Each run owns its cancellation event and result dictionaries. Old runs
+# cannot publish into a newly selected instrument's session.
+BT_SESSION=None
 
 
 def bt_quote(mid):
@@ -406,14 +414,14 @@ def bt_quote(mid):
     return mid*(1-half),mid*(1+half)
 
 
-def bt_replay(name,rows,interval):
+def bt_replay(name,rows,interval,cancel):
     # Chronological walk-forward replay. Signals use only a closed candle;
     # the earliest possible fill is the following candle's open.
     trades=[]
     p=dict(cash=1000.,pos=None)
     pending=None
     for i in range(299,len(rows)):
-        if i%500==0 and STOP.is_set(): raise RuntimeError('Backtest stopped')
+        if i%100==0 and (STOP.is_set() or cancel.is_set()): raise RuntimeError('Backtest stopped')
         c=rows[i]
         ts=c[0]/1000
         bid,ask=bt_quote(c[1])
@@ -526,29 +534,29 @@ def bt_report(raw,open_excluded,rows,interval):
     return dict(stats=stats,curve=curve,drawdown=drawdown,trades=trades)
 
 
-def bt_status(interval,status,message):
+def bt_status(session,interval,status,message):
     with BT_LOCK:
         for name in NAMES:
-            BT_PROGRESS[f'{name}-{interval}']=dict(status=status,message=message)
+            session['progress'][f'{name}-{interval}']=dict(status=status,message=message)
 
 
-def bt_run():
-    global BT_RUNNING
+def bt_run(session):
+    cancel=session['cancel']; symbol=session['symbol']
     # Freeze the requested endpoint at the start; all strategies see the
     # same candle snapshot within each timeframe. Fetch pages newest first.
     snapshot=int(time.time()*1000)
     try:
         for interval in (1,5):
-            if STOP.is_set(): break
+            if (STOP.is_set() or cancel.is_set()): break
             step=interval*60000
             end=snapshot//step*step-1
             rows=[]; desired=10000; exhausted=False
             try:
                 while True:
-                    bt_status(interval,'running',f'Pobieranie historii: {len(rows)} świec')
+                    bt_status(session,interval,'running',f'Pobieranie historii: {len(rows)} świec')
                     while len(rows)<desired and not exhausted:
-                        if STOP.is_set(): return
-                        response=api('kline',interval=str(interval),limit=1000,end=end)
+                        if (STOP.is_set() or cancel.is_set()): return
+                        response=api('kline',symbol,interval=str(interval),limit=1000,end=end)
                         page=sorted([list(map(float,x[:6])) for x in response['result']['list']
                             if int(x[0])+step<=min(snapshot,int(response['time'])) and int(x[0])<=end])
                         if not page:
@@ -564,78 +572,81 @@ def bt_run():
                         page=page[cut:]
                         rows=page+rows
                         end=int(page[0][0])-1
-                        if STOP.wait(.15): return
+                        if cancel.wait(.15) or STOP.is_set(): return
                     if len(rows)<301: raise RuntimeError('Za mało ciągłych danych OHLCV do testu')
                     reports={}
                     for name in NAMES:
+                        if STOP.is_set() or cancel.is_set(): return
                         key=f'{name}-{interval}'
                         with BT_LOCK:
-                            BT_PROGRESS[key]=dict(status='running',message=f'Analiza {len(rows)} świec')
-                        raw,opened=bt_replay(name,rows,interval)
+                            session['progress'][key]=dict(status='running',message=f'Analiza {len(rows)} świec')
+                        raw,opened=bt_replay(name,rows,interval,cancel)
                         reports[key]=bt_report(raw,opened,rows,interval)
                         with BT_LOCK:
-                            BT_RESULTS[key]=reports[key]
-                            BT_PROGRESS[key]=dict(status='running',message=f'Znaleziono {len(raw)} zamkniętych transakcji')
+                            session['results'][key]=reports[key]
+                            session['progress'][key]=dict(status='running',message=f'Znaleziono {len(raw)} zamkniętych transakcji')
                     if all(v['stats']['count']>=BT_TARGET for v in reports.values()) or exhausted or len(rows)>=BT_LIMIT:
                         with BT_LOCK:
                             for key,value in reports.items():
                                 count=value['stats']['count']
-                                BT_PROGRESS[key]=dict(status='ready' if count>=BT_TARGET else 'partial',
+                                session['progress'][key]=dict(status='ready' if count>=BT_TARGET else 'partial',
                                     message=f'{count}/{BT_TARGET} transakcji; {len(rows)} świec')
                         break
                     desired=min(BT_LIMIT,desired*2)
             except Exception as error:
-                bt_status(interval,'error',str(error))
+                bt_status(session,interval,'error',str(error))
     finally:
-        with BT_LOCK: BT_RUNNING=False
+        with BT_LOCK: session['running']=False
 
 
-def launch_backtests():
-    global BT_RUNNING
+def launch_backtests(replace=False):
+    # Call while holding LOCK (or at startup before serving requests).
+    global BT_SESSION
     with BT_LOCK:
-        if BT_RUNNING: return False
-        BT_RUNNING=True; BT_RESULTS.clear(); BT_PROGRESS.clear()
+        if BT_SESSION and BT_SESSION['running'] and not replace: return False
+        if BT_SESSION: BT_SESSION['cancel'].set()
+        session=dict(symbol=ACTIVE_SYMBOL,epoch=MARKET_EPOCH,cancel=threading.Event(),
+                     running=True,results={},progress={})
         for name in NAMES:
             for i in (1,5):
-                BT_PROGRESS[f'{name}-{i}']=dict(status='queued',message='Oczekuje na test')
-    threading.Thread(target=bt_run,daemon=True,name='historical-backtest').start()
+                session['progress'][f'{name}-{i}']=dict(status='queued',message='Oczekuje na test')
+        BT_SESSION=session
+    threading.Thread(target=bt_run,args=(session,),daemon=True,name='historical-backtest').start()
     return True
 
 
 def bt_thumbnails():
     with BT_LOCK:
-        return {key:dict(**status,stats=BT_RESULTS[key]['stats'],curve=BT_RESULTS[key]['curve'])
-                if key in BT_RESULTS else status.copy() for key,status in BT_PROGRESS.items()}
+        if not BT_SESSION: return {}
+        results=BT_SESSION['results']
+        return {key:dict(**status,stats=results[key]['stats'],curve=results[key]['curve'])
+                if key in results else status.copy() for key,status in BT_SESSION['progress'].items()}
 
 
 # BACKGROUND WORKER: periodically retrieve public market data and update all simulated wallets.
 def worker():
-    # Cache historical candles independently of the more frequent ticker requests; force the initial candle fetch.
-    cached={}; fetched=0
-    # Continue until the shutdown event is set.
+    # Snapshot the selected instrument and generation before network I/O.
+    cached={}; fetched=0; cached_epoch=-1
     while not STOP.is_set():
+        with LOCK:
+            symbol=ACTIVE_SYMBOL; epoch=MARKET_EPOCH
+        if epoch!=cached_epoch:
+            cached={}; fetched=0; cached_epoch=epoch
         try:
-            # Refresh both candle series when at least eight seconds have passed since the previous successful refresh.
             if time.time()-fetched>=8:
-                # Download one- and five-minute candles, then record the refresh time.
-                cached={i:candles(i) for i in (1,5)}; fetched=time.time()
-            # Fetch the current public spot ticker for BTCUSDT.
-            row=api('tickers')['result']['list'][0]
-            # Read the best bid and ask and record the local quote receipt time in Unix seconds.
+                cached={i:candles(i,symbol) for i in (1,5)}; fetched=time.time()
+            row=api('tickers',symbol)['result']['list'][0]
+            if row.get('symbol')!=symbol: raise ValueError('Ticker symbol mismatch')
             bid,ask=float(row['bid1Price']),float(row['ask1Price']); now=time.time()
-            # Reject missing, crossed or invalid prices before using them in the simulation.
             if not 0<bid<=ask or not math.isfinite(ask): raise ValueError('Invalid quote')
-            # Hold the shared-state lock so HTTP requests cannot interleave wallet updates.
             with LOCK:
-                # Publish the quote, clear the previous error, and retain up to 100 closed OHLCV candles per timeframe for charts.
+                # A switch during a network request invalidates the entire old snapshot.
+                if epoch!=MARKET_EPOCH: continue
                 market.update(bid=bid,ask=ask,time=now,error='',charts={i:c[-100:] for i,c in cached.items()})
-                # Update each wallet with its corresponding candle series and the same current quote.
                 for key,p in wallets.items(): update(key,p,cached.get(int(key.split('-')[1]),[]),bid,ask,now)
-        # Catch network, API, parsing or simulation exceptions so the worker can continue.
         except Exception as e:
-            # Expose the error message to the dashboard while protecting shared state.
-            with LOCK: market['error']=str(e)
-        # Wait two seconds, or exit sooner if shutdown is requested. Network and processing time add to the actual polling interval.
+            with LOCK:
+                if epoch==MARKET_EPOCH: market['error']=str(e)
         STOP.wait(2)
 
 
@@ -648,7 +659,10 @@ async def lifespan(app):
     # Yield control so FastAPI can serve requests while the worker runs.
     yield
     # Signal the worker to stop and wait up to one second for it to finish.
-    STOP.set(); t.join(timeout=1)
+    STOP.set()
+    with BT_LOCK:
+        if BT_SESSION: BT_SESSION['cancel'].set()
+    t.join(timeout=1)
 
 
 # Create the FastAPI application with the custom lifecycle handler.
@@ -657,11 +671,12 @@ app=FastAPI(lifespan=lifespan)
 
 # HTTP POST endpoint for starting or stopping one strategy on either or both timeframes.
 @app.post('/control/{name}/{action}/{interval}')
-def control(name:str,action:str,interval:str):
+def control(name:str,action:str,interval:str,epoch:int):
     # Validate the strategy, action and timeframe; invalid input returns HTTP 400.
     if name not in NAMES or action not in ('start','stop') or interval not in ('1','5','both'): raise HTTPException(400,'Invalid control')
     # Protect all changes to the shared wallet state.
     with LOCK:
+        if epoch!=MARKET_EPOCH: raise HTTPException(409,'Instrument changed; refresh the panel')
         # Iterate over both supported timeframes.
         for i in (1,5):
             # Skip the timeframe not requested unless the user selected both.
@@ -702,21 +717,51 @@ def state():
             # Expose status, equity, trade count, wins, drawdown percent, profit factor (gross profit / gross loss), position and last 20 trades. PF is None when there are no losses.
             out[k]=dict(status=p['status'], equity=value, trades=len(h), wins=wins, dd=p['dd']*100, pf=gain/loss if loss else None, position=p['pos'], history=h[-20:])
         # Return the market snapshot and wallet statistics as JSON.
-        return dict(market=market.copy(),wallets=out,backtests=bt_thumbnails())
+        return dict(symbol=ACTIVE_SYMBOL,epoch=MARKET_EPOCH,market=market.copy(),wallets=out,backtests=bt_thumbnails())
 
 
-# Read a historical report or manually refresh the frozen historical snapshot.
+# Switch instruments atomically with respect to live wallet updates.
+# Flat active wallets are stopped; open positions must be closed first.
+@app.post('/instrument/{symbol}')
+def select_instrument(symbol:str,epoch:int):
+    global ACTIVE_SYMBOL,MARKET_EPOCH,wallets
+    if symbol not in SYMBOLS: raise HTTPException(400,'Unsupported instrument')
+    with LOCK:
+        if epoch!=MARKET_EPOCH: raise HTTPException(409,'Instrument changed; refresh the panel')
+        if symbol==ACTIVE_SYMBOL: return dict(symbol=symbol,epoch=MARKET_EPOCH)
+        if any(p['pos'] for p in wallets.values()):
+            raise HTTPException(409,'Najpierw zamknij wszystkie otwarte pozycje obecnego instrumentu.')
+        # Load the new database before changing the active market.
+        incoming=load(symbol)
+        for key,p in wallets.items():
+            p.update(status='off',last=0)
+            save(key,p)
+        ACTIVE_SYMBOL=symbol
+        MARKET_EPOCH+=1
+        wallets=incoming
+        market.update(bid=0,ask=0,time=0,error='Oczekiwanie na dane',charts={})
+        # Cancel old computation and start an isolated historical run.
+        launch_backtests(replace=True)
+        return dict(symbol=symbol,epoch=MARKET_EPOCH)
+
+
 @app.get('/backtests/{key}')
-def historical_report(key:str):
-    if key not in wallets: raise HTTPException(404,'Unknown wallet')
-    with BT_LOCK:
-        return dict(progress=BT_PROGRESS.get(key,dict(status='queued',message='Oczekuje')),
-                    report=BT_RESULTS.get(key))
+def historical_report(key:str,epoch:int):
+    with LOCK:
+        if epoch!=MARKET_EPOCH: raise HTTPException(409,'Instrument changed')
+        if key not in wallets: raise HTTPException(404,'Unknown wallet')
+        with BT_LOCK:
+            session=BT_SESSION
+            return dict(symbol=ACTIVE_SYMBOL,epoch=MARKET_EPOCH,
+                        progress=session['progress'].get(key,dict(status='queued',message='Oczekuje')) if session else dict(status='queued',message='Oczekuje'),
+                        report=session['results'].get(key) if session else None)
 
 
 @app.post('/backtests/run')
-def historical_refresh():
-    return dict(started=launch_backtests())
+def historical_refresh(epoch:int):
+    with LOCK:
+        if epoch!=MARKET_EPOCH: raise HTTPException(409,'Instrument changed')
+        return dict(started=launch_backtests())
 
 
 # DASHBOARD: responsive cards, embedded educational artwork, OHLCV chart and color-coded wallet statistics.
@@ -1752,9 +1797,10 @@ dialog{background:#131e30;color:var(--text);border:1px solid #41536d;border-radi
 </head>
 <body>
 <main>
-<header><div class="eyebrow">Paper trading / BTCUSDT SPOT quotes / LONG + SHORT</div><h1>Automatyczny Skalper <small>v0.1.3</small></h1><p class="muted">Symulacja LONG / SHORT • 8 niezależnych portfeli • bez prawdziwych zleceń</p></header>
+<header><div class="eyebrow">Paper trading / <span id="header-symbol">BTCUSDT</span> SPOT quotes / LONG + SHORT</div><h1>Automatyczny Skalper <small>v0.1.4</small></h1><p class="muted">Symulacja LONG / SHORT • 8 niezależnych portfeli • bez prawdziwych zleceń</p></header>
 <section class="panel">
-<div class="head"><h2>BTC / USDT</h2><span id="market-status" class="pill neutral">Oczekiwanie na dane</span></div>
+<div class="head"><h2 id="market-symbol">BTC / USDT</h2><span id="market-status" class="pill neutral">Oczekiwanie na dane</span></div>
+<div class="chart-controls"><label>Instrument <select id="instrument" disabled><option value="BTCUSDT">BTC / USDT – Bitcoin</option><option value="ETHUSDT">ETH / USDT – Ethereum</option><option value="LINKUSDT">LINK / USDT – Chainlink</option><option value="SOLUSDT">SOL / USDT – Solana</option><option value="XRPUSDT">XRP / USDT – XRP</option><option value="DOGEUSDT">DOGE / USDT – Dogecoin</option><option value="HYPEUSDT">HYPE / USDT – Hyperliquid</option></select></label><small id="instrument-note">Osobne portfele i historia dla każdej pary. Zmiana wymaga zamkniętych pozycji.</small></div>
 <div class="market"><div class="quote"><small>Bid / sprzedaż</small><strong id="bid" class="neg">—</strong></div><div class="quote"><small>Ask / zakup</small><strong id="ask" class="pos">—</strong></div><div class="quote"><small>Spread</small><strong id="spread">—</strong></div><small id="quote-time"></small></div>
 <div class="chart-controls">
 <label>Interwał <select id="chart-interval"><option value="1">1m</option><option value="5">5m</option></select></label>
@@ -1762,7 +1808,7 @@ dialog{background:#131e30;color:var(--text);border:1px solid #41536d;border-radi
 <label>Świece <input id="chart-count" type="range" min="20" max="100" value="60" step="5"><span id="chart-count-label">60</span></label>
 <label>Przesunięcie <input id="chart-offset" type="range" min="0" max="40" value="0" step="1"><span id="chart-offset-label">0</span></label>
 </div>
-<div class="chart-wrap"><svg id="chart" viewBox="0 0 1000 390" role="img" aria-label="Wykres świecowy BTC USDT i wolumen"></svg></div>
+<div class="chart-wrap"><svg id="chart" viewBox="0 0 1000 390" role="img" aria-label="Wykres świecowy instrumentu i wolumen"></svg></div>
 <div class="legend"><span class="pos">■ Wzrost / LONG</span><span class="neg">■ Spadek / SHORT / SL</span><span class="info">◆ Wyjście</span><span class="warn">— Cena wejścia</span><span class="pos">— TP</span><span>Wolumen • do 100 zamkniętych świec • znaczniki wybranej strategii</span></div>
 </section>
 <section class="panel"><div class="head"><div><h2>Backtesting historyczny</h2><p class="muted">Ostatnie 100 zamkniętych transakcji każdego portfela. Kliknij miniaturę pod jego statystykami.</p></div><button id="bt-run" type="button">Przelicz ponownie</button></div><small id="bt-run-status">Test startuje automatycznie. Wyniki nie zmieniają portfeli live.</small></section>
@@ -1785,7 +1831,38 @@ const tone=n=>typeof n!=='number'||!Number.isFinite(n)||n===0?'neutral':n>0?'pos
 const safe=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const statusNames={active:'AKTYWNA',off:'WYŁĄCZONA',stopping:'ZATRZYMYWANIE'};
 const statusColors={active:'pos',off:'neutral',stopping:'warn'};
-let latest=null,loading=false;
+let latest=null,loading=false,switching=false,viewGeneration=0;
+const base=()=> (latest?.symbol||'BTCUSDT').slice(0,-4);
+const priceDigits=()=>({BTC:2,ETH:2,LINK:4,SOL:3,XRP:5,DOGE:6,HYPE:4}[base()]||4);
+const price=n=>num(n,priceDigits());
+const epochQuery=()=>'?epoch='+encodeURIComponent(latest?.epoch??-1);
+function clearInstrumentView(){
+ if($('bt-dialog').open)$('bt-dialog').close();
+ $('chart').innerHTML='';$('chart-offset').value=0;
+ for(const id of ['bid','ask','spread'])$(id).textContent='—';
+ $('quote-time').textContent='';
+ $('market-status').textContent='Oczekiwanie na dane';
+ $('market-status').className='pill neutral';
+ $('bt-run').disabled=true;
+ $('bt-run-status').textContent='Oczekiwanie na test';
+ for(const id of Object.keys(strategies))for(const tf of [1,5])$(id+'-'+tf).textContent=tf+'m • oczekiwanie na dane';
+}
+$('instrument').addEventListener('change',async()=>{
+ if(!latest||switching)return;
+ const target=$('instrument').value;
+ if(target===latest.symbol)return;
+ switching=true;viewGeneration++;$('instrument').disabled=true;
+ try{
+  const response=await fetch('/instrument/'+target+epochQuery(),{method:'POST'});
+  if(!response.ok){const e=await response.json();throw Error(e.detail||'HTTP '+response.status)}
+  const selected=await response.json();
+  clearInstrumentView();latest=null;
+  $('header-symbol').textContent=selected.symbol;
+  $('market-symbol').textContent=selected.symbol.slice(0,-4)+' / USDT';
+  $('instrument-note').textContent='Zmieniono instrument. Strategie należy uruchomić przyciskiem START.';
+ }catch(error){$('instrument-note').textContent=error.message;if(latest)$('instrument').value=latest.symbol}
+ finally{switching=false;await refresh();$('instrument').disabled=!latest}
+});
 // An original compact schematic for the new strategy, separate from the three existing images.
 const multiArt='<svg viewBox="0 0 300 230" role="img" aria-label="Schemat potwierdzenia czterech wskaźników"><rect width="300" height="230" fill="#0b1525"/><g stroke="#24344a"><path d="M12 30H288M12 70H288M12 110H288M12 150H288M12 190H288"/></g><path d="M12 125 Q145 120 288 80" fill="none" stroke="#fbbf24" stroke-width="2"/><path d="M12 108 Q70 114 105 93 T288 46" fill="none" stroke="#60a5fa" stroke-width="2"/><path d="M12 98L38 110 64 85 90 105 116 74 142 83 168 48 194 58 220 32 246 39 288 15" fill="none" stroke="#4ade80" stroke-width="2.5"/><path d="M10 151H290M10 194H290" stroke="#64748b"/><g fill="#60a5fa"><rect x="142" y="139" width="12" height="12"/><rect x="168" y="132" width="12" height="19"/><rect x="194" y="125" width="12" height="26"/><rect x="220" y="130" width="12" height="21"/><rect x="246" y="122" width="12" height="29"/></g><path d="M12 205 Q85 214 142 186 T288 170" fill="none" stroke="#60a5fa" stroke-width="2"/><path d="M12 205 Q100 208 142 195 T288 183" fill="none" stroke="#fbbf24" stroke-width="2"/><path d="M168 25V216" stroke="#4ade80" stroke-dasharray="4 4"/><g fill="#e7edf6" font-size="10"><text x="15" y="120">EMA 200</text><text x="15" y="75">SSL</text><text x="15" y="145">QQE</text><text x="15" y="190">MACD</text><text x="175" y="24">LONG</text></g></svg>';
 // Build static card shells once so controls retain their selection during refresh.
@@ -1795,10 +1872,11 @@ for(const [id,s] of Object.entries(strategies)){
 // Send a control command only to the chosen strategy and timeframe.
 for(const button of document.querySelectorAll('[data-action]')){
  button.addEventListener('click',async()=>{
+  if(switching||!latest)return;
   button.disabled=true;
   try{
    const id=button.dataset.strategy;
-   const response=await fetch('/control/'+id+'/'+button.dataset.action+'/'+$(id).value,{method:'POST'});
+   const response=await fetch('/control/'+id+'/'+button.dataset.action+'/'+$(id).value+epochQuery(),{method:'POST'});
    if(!response.ok)throw Error(await response.text());
    await refresh();
   }catch(error){alert(error.message)}finally{button.disabled=false}
@@ -1810,7 +1888,7 @@ function renderWallet(key,p){
  const pl=p.equity==null?null:p.equity-1000;
  const win=p.trades?100*p.wins/p.trades:null;
  const q=p.position;
- const position=q?'<div class="position"><strong class="'+(q.side==='SHORT'?'neg':'pos')+'">● '+(q.side==='SHORT'?'SHORT':'LONG')+'</strong><div class="levels"><div><small>Wejście</small><b>'+num(q.entry)+'</b></div><div class="neg"><small>Stop Loss</small><b>'+num(q.sl)+'</b></div><div class="pos"><small>Take Profit</small><b>'+num(q.tp)+'</b></div></div><small>Ilość: '+num(q.qty,8)+' BTC</small></div>':'<div class="position muted">Brak otwartej pozycji</div>';
+ const position=q?'<div class="position"><strong class="'+(q.side==='SHORT'?'neg':'pos')+'">● '+(q.side==='SHORT'?'SHORT':'LONG')+'</strong><div class="levels"><div><small>Wejście</small><b>'+price(q.entry)+'</b></div><div class="neg"><small>Stop Loss</small><b>'+price(q.sl)+'</b></div><div class="pos"><small>Take Profit</small><b>'+price(q.tp)+'</b></div></div><small>Ilość: '+num(q.qty,8)+' '+base()+'</small></div>':'<div class="position muted">Brak otwartej pozycji</div>';
  const history=p.history.slice(-5).reverse().map(t=>'<div class="trade"><span>'+safe(new Date(t.closed*1000).toLocaleString('pl-PL'))+' · '+(t.side==='SHORT'?'SHORT':'LONG')+' · '+safe(t.reason)+'</span><strong class="'+tone(t.pnl)+'">'+signed(t.pnl)+' USDT</strong></div>').join('');
  $(key).innerHTML='<div class="wallet-head"><h3>'+key.split('-')[1]+' min</h3><span class="pill '+(statusColors[p.status]||'neutral')+'">'+safe(statusNames[p.status]||p.status)+'</span></div><div class="metrics">'+metric('Kapitał / USDT',num(p.equity))+metric('P/L / USDT',signed(pl),tone(pl))+metric('Zamknięte transakcje',num(p.trades,0))+metric('Skuteczność',win==null?'—':num(win)+'%')+metric('Maks. drawdown',num(p.dd)+'%',p.dd>0?'neg':'neutral')+metric('Profit Factor',num(p.pf),p.pf==null?'neutral':p.pf>1?'pos':p.pf<1?'neg':'neutral')+'</div>'+position+'<h3 class="history-title">Ostatnie transakcje</h3><div class="history">'+(history||'<span class="muted">Brak zamkniętych transakcji</span>')+'</div>'+btThumbnail(key);
 }
@@ -1849,7 +1927,7 @@ function btGraphic(report,key){
  const rows=Math.ceil(metrics.length/4), chartsY=120+rows*58, height=chartsY+485;
  let svg='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 '+width+' '+height+'" font-family="system-ui, sans-serif" role="img" aria-label="Raport backtestu"><rect width="'+width+'" height="'+height+'" fill="#0b1525" rx="12"/>';
  svg+=txt(20,30,strategies[key.split('-')[0]].name+' / '+key.split('-')[1]+'m',23,'#e7edf6',700);
- svg+=txt(20,53,'BTC/USDT • '+s.count+'/100 zamkniętych transakcji • początek: 1000 USDT • '+s.candles+' świec',13,'#a0aec3');
+ svg+=txt(20,53,base()+'/USDT • '+s.count+'/100 zamkniętych transakcji • początek: 1000 USDT • '+s.candles+' świec',13,'#a0aec3');
  svg+=txt(20,74,'Okres transakcji: '+btDate(s.first)+' — '+btDate(s.last),13,'#a0aec3');
  svg+=txt(20,94,'Zakres danych: '+btDate(s.scan_start)+' — '+btDate(s.scan_end),12,'#a0aec3');
  metrics.forEach(([label,value],i)=>{const x=20+(i%4)*242,y=112+Math.floor(i/4)*58;svg+=rect(x,y,232,51)+txt(x+9,y+16,label,11,'#a0aec3')+txt(x+9,y+37,value,17,i===1||i===2?(s.net>=0?'#4ade80':'#fb7185'):'#e7edf6',650)});
@@ -1875,11 +1953,11 @@ function btGraphic(report,key){
 }
 async function loadBt(){
  if(!btKey||btLoading)return;
- const key=btKey;btLoading=true;
+ const key=btKey,epoch=latest?.epoch;btLoading=true;
  try{
-  const response=await fetch('/backtests/'+key,{cache:'no-store'});
+  const response=await fetch('/backtests/'+key+epochQuery(),{cache:'no-store'});
   if(!response.ok)throw Error('HTTP '+response.status);
-  const data=await response.json();if(key!==btKey)return;
+  const data=await response.json();if(key!==btKey||epoch!==latest?.epoch||data.epoch!==epoch)return;
   $('bt-message').textContent=data.progress.message+(data.progress.status==='ready'?' · Gotowe':data.progress.status==='partial'?' · Niepełna próbka':data.progress.status==='error'?' · Błąd':' · Test trwa');
   const signature=JSON.stringify(data.report);
   if(signature===btLastSignature)return;
@@ -1887,19 +1965,19 @@ async function loadBt(){
   $('bt-download').disabled=!data.report;
   $('bt-report').innerHTML=data.report?btGraphic(data.report,key):'';
   if(!data.report){$('bt-table').innerHTML='';return}
-  const header=['#','Kierunek','Otwarcie','Zamknięcie','Wejście','Wyjście','SL','TP','Ilość BTC','Powód','Prowizja','Spread/poślizg','R netto','P/L USDT','Kapitał'];
+  const header=['#','Kierunek','Otwarcie','Zamknięcie','Wejście','Wyjście','SL','TP','Ilość '+base(),'Powód','Prowizja','Spread/poślizg','R netto','P/L USDT','Kapitał'];
   const body=data.report.trades.map((t,i)=>{
-   const cells=[i+1,t.side,btDate(t.opened),btDate(t.closed),btFmt(t.entry),btFmt(t.exit),btFmt(t.sl),btFmt(t.tp),btFmt(t.qty,8),t.reason+(t.ambiguous?'*':''),btFmt(t.fees),btFmt(t.price_cost),btFmt(t.r),signed(t.pnl),btFmt(t.equity)];
+   const cells=[i+1,t.side,btDate(t.opened),btDate(t.closed),price(t.entry),price(t.exit),price(t.sl),price(t.tp),btFmt(t.qty,8),t.reason+(t.ambiguous?'*':''),btFmt(t.fees),btFmt(t.price_cost),btFmt(t.r),signed(t.pnl),btFmt(t.equity)];
    return '<tr>'+cells.map((v,j)=>'<td'+(j===13?' class="'+tone(t.pnl)+'"':'')+'>'+safe(v)+'</td>').join('')+'</tr>';
   }).join('');
   $('bt-table').innerHTML='<h3>Lista transakcji</h3><table><thead><tr>'+header.map(h=>'<th>'+safe(h)+'</th>').join('')+'</tr></thead><tbody>'+body+'</tbody></table><small>* SL oraz TP w tej samej świecy; przyjęto SL.</small>';
- }catch(error){if(key===btKey)$('bt-message').textContent='Błąd raportu: '+error.message}
+ }catch(error){if(key===btKey&&epoch===latest?.epoch)$('bt-message').textContent='Błąd raportu: '+error.message}
  finally{btLoading=false}
 }
 $('cards').addEventListener('click',event=>{
  const button=event.target.closest('[data-bt]');if(!button)return;
  btKey=button.dataset.bt;btLastSignature='';
- $('bt-title').textContent='Backtest · '+strategies[btKey.split('-')[0]].name+' · '+btKey.split('-')[1]+'m';
+ $('bt-title').textContent='Backtest · '+base()+'/USDT · '+strategies[btKey.split('-')[0]].name+' · '+btKey.split('-')[1]+'m';
  $('bt-report').innerHTML='';$('bt-table').innerHTML='';$('bt-message').textContent='Odczyt raportu';$('bt-download').disabled=true;
  if(!$('bt-dialog').open)$('bt-dialog').showModal();loadBt();
 });
@@ -1908,11 +1986,12 @@ $('bt-dialog').addEventListener('close',()=>{btKey=null;btLastSignature=''});
 $('bt-download').addEventListener('click',()=>{
  const svg=$('bt-report').querySelector('svg');if(!svg)return;
  const url=URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(svg)],{type:'image/svg+xml;charset=utf-8'}));
- const a=document.createElement('a');a.href=url;a.download='backtest-'+btKey+'.svg';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+ const a=document.createElement('a');a.href=url;a.download='backtest-'+latest.symbol+'-'+btKey+'.svg';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 });
 $('bt-run').addEventListener('click',async()=>{
+ if(switching||!latest)return;
  $('bt-run').disabled=true;
- try{const response=await fetch('/backtests/run',{method:'POST'});if(!response.ok)throw Error('HTTP '+response.status);await response.json();await refresh()}
+ try{const response=await fetch('/backtests/run'+epochQuery(),{method:'POST'});if(!response.ok)throw Error('HTTP '+response.status);await response.json();await refresh()}
  catch(error){$('bt-run-status').textContent=error.message}
  finally{$('bt-run').disabled=false}
 });
@@ -1951,22 +2030,22 @@ function drawChart(){
  const step=(right-left)/rows.length,x=i=>left+step*(i+.5),w=Math.max(2,step*.62);
  const vmax=Math.max(1,...rows.map(c=>c[5]));
  let out='<rect x="0" y="0" width="1000" height="390" fill="#0b1525"/>';
- for(let i=0;i<=5;i++){const yy=top+(bottom-top)*i/5,v=high-(high-low)*i/5;out+='<line x1="'+left+'" y1="'+yy+'" x2="'+right+'" y2="'+yy+'" stroke="#24344a"/><text x="8" y="'+(yy+4)+'" fill="#a0aec3" font-size="11">'+num(v,0)+'</text>'}
- out+='<text x="8" y="13" fill="#a0aec3" font-size="11">USDT</text><text x="8" y="'+(volTop+14)+'" fill="#a0aec3" font-size="11">VOL BTC</text>';
+ for(let i=0;i<=5;i++){const yy=top+(bottom-top)*i/5,v=high-(high-low)*i/5;out+='<line x1="'+left+'" y1="'+yy+'" x2="'+right+'" y2="'+yy+'" stroke="#24344a"/><text x="8" y="'+(yy+4)+'" fill="#a0aec3" font-size="11">'+price(v)+'</text>'}
+ out+='<text x="8" y="13" fill="#a0aec3" font-size="11">USDT</text><text x="8" y="'+(volTop+14)+'" fill="#a0aec3" font-size="11">VOL '+base()+'</text>';
  rows.forEach((c,i)=>{
   const color=c[4]>=c[1]?'#4ade80':'#fb7185';
   const cx=x(i),by=Math.min(y(c[1]),y(c[4])),bh=Math.max(1.2,Math.abs(y(c[1])-y(c[4])));
   const vh=Math.max(1,c[5]/vmax*(volBottom-volTop));
-  const tip=new Date(c[0]).toLocaleString('pl-PL')+' | O '+num(c[1])+' H '+num(c[2])+' L '+num(c[3])+' C '+num(c[4])+' V '+num(c[5],4)+' BTC';
+  const tip=new Date(c[0]).toLocaleString('pl-PL')+' | O '+price(c[1])+' H '+price(c[2])+' L '+price(c[3])+' C '+price(c[4])+' V '+num(c[5],4)+' '+base();
   out+='<g><title>'+safe(tip)+'</title><line x1="'+cx+'" y1="'+y(c[2])+'" x2="'+cx+'" y2="'+y(c[3])+'" stroke="'+color+'" stroke-width="1.2"/><rect x="'+(cx-w/2)+'" y="'+by+'" width="'+w+'" height="'+bh+'" fill="'+color+'"/><rect x="'+(cx-w/2)+'" y="'+(volBottom-vh)+'" width="'+w+'" height="'+vh+'" fill="'+color+'" opacity=".55"/></g>';
   if(i===0||i===rows.length-1||i%Math.max(1,Math.ceil(rows.length/6))===0){const label=new Date(c[0]).toLocaleTimeString('pl-PL',{hour:'2-digit',minute:'2-digit'});out+='<text x="'+cx+'" y="366" text-anchor="middle" fill="#a0aec3" font-size="11">'+label+'</text>'}
  });
  for(const l of levels){
-  const yy=y(l.v);out+='<line x1="'+left+'" x2="'+right+'" y1="'+yy+'" y2="'+yy+'" stroke="'+l.color+'" stroke-dasharray="5 5"/><text x="'+(right+7)+'" y="'+(yy+4)+'" fill="'+l.color+'" font-size="10">'+l.label+' '+num(l.v)+'</text>';
+  const yy=y(l.v);out+='<line x1="'+left+'" x2="'+right+'" y1="'+yy+'" y2="'+yy+'" stroke="'+l.color+'" stroke-dasharray="5 5"/><text x="'+(right+7)+'" y="'+(yy+4)+'" fill="'+l.color+'" font-size="10">'+l.label+' '+price(l.v)+'</text>';
  }
  for(const m of marks){
   const i=rows.findIndex(c=>m.time>=c[0]/1000&&m.time<c[0]/1000+60*Number(tf));
-  if(i>=0){const cx=x(i),cy=y(m.price);out+='<circle cx="'+cx+'" cy="'+cy+'" r="4.5" fill="'+m.color+'" stroke="#fff"><title>'+safe(m.label+' @ '+num(m.price))+'</title></circle>'}
+  if(i>=0){const cx=x(i),cy=y(m.price);out+='<circle cx="'+cx+'" cy="'+cy+'" r="4.5" fill="'+m.color+'" stroke="#fff"><title>'+safe(m.label+' @ '+price(m.price))+'</title></circle>'}
  }
  svg.innerHTML=out;
 }
@@ -1976,12 +2055,18 @@ for(const id of ['chart-interval','chart-strategy','chart-count','chart-offset']
 }
 // Poll the local API without overlapping requests; report stale data explicitly.
 async function refresh(){
- if(loading)return;loading=true;
+ if(loading||switching)return;loading=true;
+ const generation=viewGeneration;
  try{
   const r=await fetch('/state',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);
-  latest=await r.json();const m=latest.market;
-  $('bid').textContent=m.bid?num(m.bid):'—';$('ask').textContent=m.ask?num(m.ask):'—';
-  $('spread').textContent=m.bid&&m.ask?num(m.ask-m.bid)+' USDT':'—';
+  const data=await r.json();
+  if(switching||generation!==viewGeneration)return;
+  if(!latest||data.epoch!==latest.epoch)clearInstrumentView();
+  latest=data;const m=latest.market;
+  $('instrument').value=latest.symbol;$('instrument').disabled=false;
+  $('header-symbol').textContent=latest.symbol;$('market-symbol').textContent=base()+' / USDT';
+  $('bid').textContent=m.bid?price(m.bid):'—';$('ask').textContent=m.ask?price(m.ask):'—';
+  $('spread').textContent=m.bid&&m.ask?num(m.ask-m.bid,priceDigits()+1)+' USDT':'—';
   $('quote-time').textContent=m.time?'Ostatnia cena: '+new Date(m.time*1000).toLocaleTimeString('pl-PL'):'Brak ceny';
   const stale=!m.time||Date.now()/1000-m.time>10;
   const status=$('market-status');
@@ -1994,6 +2079,7 @@ async function refresh(){
   for(const [key,p] of Object.entries(latest.wallets))renderWallet(key,p);
   drawChart();
  }catch(error){
+  if(generation!==viewGeneration)return;
   $('market-status').textContent='Błąd panelu: '+error.message;
   $('market-status').className='pill neg';
  }finally{loading=false}
