@@ -26,7 +26,7 @@ API = 'https://api.bybit.com'
 # Simulation assumptions: 0.1% fee per side, 0.02% adverse slippage per side, 25% of available cash allocated per entry.
 FEE, SLIP, FRACTION = .001, .0002, .25
 # Internal strategy identifiers mapped to human-readable labels.
-NAMES = {'ema': 'EMA Pullback', 'bb': 'Bollinger + RSI', 'vol': 'Volume Breakout'}
+NAMES = {'ema': 'EMA Pullback', 'bb': 'Bollinger + RSI', 'vol': 'Volume Breakout', 'multi': 'Multi-Indicator Trend'}
 # A reentrant lock serializes shared-state access by the market worker and HTTP handlers.
 LOCK = threading.RLock()
 # This event signals the background worker to stop.
@@ -52,7 +52,7 @@ def load():
         old = dict(con.execute('SELECT id,data FROM wallets'))
     # Prepare the in-memory wallet collection.
     result = {}
-    # Each of the three strategies has a separate wallet for each of the two timeframes.
+    # Each strategy has a separate wallet for each of the two timeframes.
     for name in NAMES:
         for interval in (1, 5):
             # Combine the strategy identifier and timeframe into a unique key, such as ema-1.
@@ -67,7 +67,7 @@ def load():
             # Register the wallet in memory and persist its initialized state.
             result[key] = p
             save(key, p)
-    # Return all six independent wallets.
+    # Return all eight independent wallets.
     return result
 
 
@@ -78,7 +78,7 @@ wallets = load()
 # MARKET DATA: call a public Bybit V5 market endpoint. Extra keyword arguments become query parameters.
 def api(path, **params):
     # Restrict requests to BTCUSDT spot; build the endpoint URL with URL-encoded parameters.
-    url = API + '/v5/market/' + path + '?' + urlencode(dict(category='spot', symbol='BTCUSDT', **params))
+    url = API + '/v5/market/' + path + '?' + urlencode(dict(category='spot', symbol='LINKUSDT', **params))
     # Send the GET request with a custom user agent and an eight-second timeout.
     with urlopen(Request(url, headers={'User-Agent': 'PaperScalper/0.1'}), timeout=8) as response:
         # Decode the response body from JSON into Python objects.
@@ -171,10 +171,115 @@ def bands(xs):
     return m-d,m,m+d
 
 
+# MULTI-INDICATOR TREND: independent implementation of the signal-producing
+# parts of historical SSL Hybrid and QQE MOD (Mihkel00), not a full Pine port.
+# SSL reference: https://github.com/JakebZeigler/TradingView/blob/master/Clones/SSL%20Hybrid.pine
+# QQE reference: https://github.com/edyatl/qqe-mod
+# The continuation and exit-arrow plots are not used in this entry model.
+def ema_series(xs,n):
+    out=[xs[0]]
+    alpha=2/(n+1)
+    for x in xs[1:]: out.append(out[-1]+alpha*(x-out[-1]))
+    return out
+
+
+def weighted(xs):
+    n=len(xs)
+    return sum(i*v for i,v in enumerate(xs,1))/(n*(n+1)/2)
+
+
+def hull(xs,n=60):
+    # HMA: weighted average of the difference of the half/full length WMAs.
+    root=int(math.sqrt(n)+.5)
+    y=[]
+    for end in range(len(xs)-root+1,len(xs)+1):
+        y.append(2*weighted(xs[end-n//2:end])-weighted(xs[end-n:end]))
+    return weighted(y)
+
+
+def rsi_series(xs,n=6):
+    delta=[b-a for a,b in zip(xs,xs[1:])]
+    up=sum(max(d,0) for d in delta[:n])/n
+    down=sum(max(-d,0) for d in delta[:n])/n
+    out=[100*up/(up+down) if up+down else 50.]
+    for d in delta[n:]:
+        up=(up*(n-1)+max(d,0))/n
+        down=(down*(n-1)+max(-d,0))/n
+        out.append(100*up/(up+down) if up+down else 50.)
+    return out
+
+
+def qqe_trailing(smoothed,factor):
+    # RSI volatility is smoothed twice over 11 periods (2*6-1).
+    delta=[abs(b-a) for a,b in zip(smoothed,smoothed[1:])]
+    distance=ema_series(ema_series(delta,11),11)
+    value=smoothed[1]
+    lower=[value-factor*distance[0]]
+    upper=[value+factor*distance[0]]
+    trend=1
+    line=[lower[0]]
+    for i in range(1,len(distance)):
+        a,b=smoothed[i],smoothed[i+1]
+        l,u=lower[-1],upper[-1]
+        gap=factor*distance[i]
+        lower.append(max(l,b-gap) if a>l and b>l else b-gap)
+        upper.append(min(u,b+gap) if a<u and b<u else b+gap)
+        if i>=2:
+            # Pine cross compares the current and previous shifted bands.
+            cross_upper=(b>u and a<=upper[-3]) or (b<u and a>=upper[-3])
+            cross_lower=(b>l and a<=lower[-3]) or (b<l and a>=lower[-3])
+            if cross_upper: trend=1
+            elif cross_lower: trend=-1
+        line.append(lower[-1] if trend==1 else upper[-1])
+    return line
+
+
+def qqe_colors(xs):
+    # Both original RSI inputs use length 6 and smoothing 5.
+    smoothed=ema_series(rsi_series(xs,6),5)
+    primary=qqe_trailing(smoothed,3.)
+    # The second factor (1.61) affects the plotted secondary trailing line,
+    # not the blue/red histogram condition; its threshold is +/-3.
+    result=[]
+    for end in (len(primary)-1,len(primary)):
+        sample=[v-50 for v in primary[end-50:end]]
+        middle=st.mean(sample); width=.35*st.pstdev(sample)
+        momentum=smoothed[end]-50
+        result.append(1 if momentum>3 and momentum>middle+width else
+                      -1 if momentum<-3 and momentum<middle-width else 0)
+    return result
+
+
+def multi_signal(c):
+    # The original baseline color uses HMA 60 +/- EMA(true range,60)*0.2.
+    # A new trade requires the first closed candle of full directional agreement.
+    xs=[r[4] for r in c]
+    baseline=[hull(xs[:-1]),hull(xs)]
+    ranges=ema_series(tr(c),60)
+    ema200=ema_series(xs,200)
+    macd=[a-b for a,b in zip(ema_series(xs,12),ema_series(xs,26))]
+    macd_signal=ema_series(macd,9)
+    filters=[]
+    for j in (-2,-1):
+        price=xs[j]; base=baseline[j]
+        filters.append(1 if price>ema200[j] and price>base+.2*ranges[j] and macd[j]>macd_signal[j] else
+                       -1 if price<ema200[j] and price<base-.2*ranges[j] and macd[j]<macd_signal[j] else 0)
+    if not filters[-1]: return None
+    qqe=qqe_colors(xs)
+    agree=[f if f==q else 0 for f,q in zip(filters,qqe)]
+    if not agree[-1] or agree[-1]==agree[0]: return None
+    # Fixed stop beyond the HMA baseline with a 0.1 ATR buffer (WMA 14).
+    # This stop/first-agreement rule is our test convention, not a Pine default.
+    buffer=.1*weighted(tr(c)[-14:])
+    if agree[-1]==1: return 'LONG', baseline[-1]-buffer, None, 2
+    return 'SHORT', baseline[-1]+buffer, None, 2
+
+
 # STRATEGIES: return (side, stop price, fixed target, reward/risk multiple), or None.
 def signal(name,c):
     # Require enough closed candles to warm up EMA 200 and the other indicators.
     if len(c)<220: return None
+    if name=='multi': return multi_signal(c)
     x = [r[4] for r in c]; a,b = c[-2:]; price = x[-1]
     low = min(r[3] for r in c[-5:]); high = max(r[2] for r in c[-5:])
     atr = wild(tr(c))
@@ -285,6 +390,224 @@ def update(key,p,c,bid,ask,now):
     save(key,p)
 
 
+# HISTORICAL BACKTEST: a separate worker and independent simulated wallets.
+# No live wallet, database history or market status is modified by this code.
+BT_LIMIT=120000
+BT_TARGET=100
+BT_SPREAD=.0001  # Assumed full bid/ask spread, 0.01%, not historical L1 data.
+BT_LOCK=threading.Lock()
+BT_RUNNING=False
+BT_RESULTS={}
+BT_PROGRESS={}
+
+
+def bt_quote(mid):
+    half=BT_SPREAD/2
+    return mid*(1-half),mid*(1+half)
+
+
+def bt_replay(name,rows,interval):
+    # Chronological walk-forward replay. Signals use only a closed candle;
+    # the earliest possible fill is the following candle's open.
+    trades=[]
+    p=dict(cash=1000.,pos=None)
+    pending=None
+    for i in range(299,len(rows)):
+        if i%500==0 and STOP.is_set(): raise RuntimeError('Backtest stopped')
+        c=rows[i]
+        ts=c[0]/1000
+        bid,ask=bt_quote(c[1])
+        if pending and not p['pos']:
+            if enter(p,pending,bid,ask,ts):
+                p['pos']['mid_entry']=c[1]
+        pending=None
+        q=p['pos']
+        if q:
+            short=q['side']=='SHORT'
+            # Translate the candle OHLC into an approximate executable quote.
+            factor=1+BT_SPREAD/2 if short else 1-BT_SPREAD/2
+            o,h,l=(c[j]*factor for j in (1,2,3))
+            stop_at_open=o>=q['sl'] if short else o<=q['sl']
+            target_at_open=o<=q['tp'] if short else o>=q['tp']
+            stop_hit=h>=q['sl'] if short else l<=q['sl']
+            target_hit=l<=q['tp'] if short else h>=q['tp']
+            fill=None; reason=None; ambiguous=False; closed=ts+interval*60
+            # Adverse gaps fill at the opening quote. Favorable gaps receive
+            # no improvement. If both barriers occur intrabar, count SL first.
+            if stop_at_open:
+                fill=o; reason='SL'; closed=ts
+            elif target_at_open:
+                fill=q['tp']; reason='TP'; closed=ts
+            elif stop_hit:
+                fill=q['sl']; reason='SL'; ambiguous=target_hit
+            elif target_hit:
+                fill=q['tp']; reason='TP'
+            if fill is not None:
+                mid_exit=fill/factor
+                eb,ea=bt_quote(mid_exit)
+                ex,released=exit_value(q,eb,ea)
+                qty=q['qty']
+                fees=qty*(q['entry']+ex)*FEE
+                direction=-1 if short else 1
+                gross=direction*(mid_exit-q['mid_entry'])*qty
+                pnl=released-q['cost']
+                risk=qty*abs(q['entry']-q['sl'])
+                trades.append(dict(side=q['side'],entry=q['entry'],exit=ex,qty=qty,
+                    sl=q['sl'],tp=q['tp'],opened=q['time'],closed=closed,reason=reason,
+                    pnl=pnl,fees=fees,price_cost=gross-fees-pnl,gross=gross,
+                    risk=risk,ambiguous=ambiguous,mid_entry=q['mid_entry'],mid_exit=mid_exit))
+                # Use a fixed test bankroll to detect the same sequence of trades
+                # independently of compounding. The final sample is rebased below.
+                p=dict(cash=1000.,pos=None)
+                continue
+        if not p['pos'] and i+1<len(rows):
+            pending=signal(name,rows[i-299:i+1])
+    return trades, bool(p['pos'])
+
+
+def bt_report(raw,open_excluded,rows,interval):
+    # Rebase the last 100 completed trades to a fresh 1000 USDT account.
+    # Scale each fixed-bankroll fill by the preceding compounded balance.
+    cash=1000.; peak=cash; max_dd=0.; max_dd_cash=0.
+    curve=[cash]; drawdown=[0.]; trades=[]
+    win_run=loss_run=max_wins=max_losses=0
+    for source in raw[-BT_TARGET:]:
+        t=source.copy(); scale=max(cash,0)/1000.
+        if scale<=0: break
+        for field in ('qty','pnl','fees','price_cost','gross','risk'):
+            t[field]*=scale
+        t['return_pct']=100*t['pnl']/cash
+        t['r']=t['pnl']/t['risk'] if t['risk'] else 0.
+        cash+=t['pnl']; t['equity']=cash
+        peak=max(peak,cash)
+        dd=100*(peak-cash)/peak
+        max_dd=max(max_dd,dd); max_dd_cash=max(max_dd_cash,peak-cash)
+        curve.append(cash); drawdown.append(dd); trades.append(t)
+        win_run=win_run+1 if t['pnl']>0 else 0
+        loss_run=loss_run+1 if t['pnl']<0 else 0
+        max_wins=max(max_wins,win_run); max_losses=max(max_losses,loss_run)
+    n=len(trades)
+    pnls=[t['pnl'] for t in trades]
+    winners=[v for v in pnls if v>0]; losers=[-v for v in pnls if v<0]
+    gain=sum(winners); loss=sum(losers)
+    durations=[max(0,t['closed']-t['opened'])/60 for t in trades]
+    first=trades[0]['opened'] if n else None
+    last=trades[-1]['closed'] if n else None
+    hours=(last-first)/3600 if n else 0
+    mean=lambda seq: st.mean(seq) if seq else None
+    stats=dict(count=n,capital=cash,net=cash-1000,roi=(cash/1000-1)*100,
+        wins=len(winners),losses=len(losers),flat=n-len(winners)-len(losers),
+        win_rate=100*len(winners)/n if n else None,
+        pf=gain/loss if loss else None,pf_infinite=bool(gain and not loss),
+        gain=gain,loss=loss,avg=mean(pnls),median=st.median(pnls) if n else None,
+        best=max(pnls) if n else None,worst=min(pnls) if n else None,
+        avg_win=mean(winners),avg_loss=mean(losers),
+        payoff=mean(winners)/mean(losers) if winners and losers else None,
+        avg_r=mean([t['r'] for t in trades]),
+        std_return=st.pstdev([t['return_pct'] for t in trades]) if n else None,
+        dd=max_dd,dd_cash=max_dd_cash,max_wins=max_wins,max_losses=max_losses,
+        recovery=(cash-1000)/max_dd_cash if max_dd_cash else None,
+        fees=sum(t['fees'] for t in trades),price_cost=sum(t['price_cost'] for t in trades),
+        gross=sum(t['gross'] for t in trades),avg_min=mean(durations),
+        median_min=st.median(durations) if n else None,max_min=max(durations) if n else None,
+        per_hour=n/hours if hours>0 else None,exposure=100*sum(durations)/(60*hours) if hours>0 else None,
+        tp=sum(t['reason']=='TP' for t in trades),sl=sum(t['reason']=='SL' for t in trades),
+        ambiguous=sum(t['ambiguous'] for t in trades),
+        first=first,last=last,scan_start=rows[0][0]/1000,
+        scan_end=rows[-1][0]/1000+60*interval,candles=len(rows),
+        open_excluded=open_excluded,
+        buy_hold=100*(trades[-1]['mid_exit']/trades[0]['mid_entry']-1) if n else None)
+    for side in ('LONG','SHORT'):
+        group=[t for t in trades if t['side']==side]
+        prefix=side.lower()
+        stats[prefix+'_count']=len(group)
+        stats[prefix+'_net']=sum(t['pnl'] for t in group)
+        stats[prefix+'_win_rate']=100*sum(t['pnl']>0 for t in group)/len(group) if group else None
+    return dict(stats=stats,curve=curve,drawdown=drawdown,trades=trades)
+
+
+def bt_status(interval,status,message):
+    with BT_LOCK:
+        for name in NAMES:
+            BT_PROGRESS[f'{name}-{interval}']=dict(status=status,message=message)
+
+
+def bt_run():
+    global BT_RUNNING
+    # Freeze the requested endpoint at the start; all strategies see the
+    # same candle snapshot within each timeframe. Fetch pages newest first.
+    snapshot=int(time.time()*1000)
+    try:
+        for interval in (1,5):
+            if STOP.is_set(): break
+            step=interval*60000
+            end=snapshot//step*step-1
+            rows=[]; desired=10000; exhausted=False
+            try:
+                while True:
+                    bt_status(interval,'running',f'Pobieranie historii: {len(rows)} świec')
+                    while len(rows)<desired and not exhausted:
+                        if STOP.is_set(): return
+                        response=api('kline',interval=str(interval),limit=1000,end=end)
+                        page=sorted([list(map(float,x[:6])) for x in response['result']['list']
+                            if int(x[0])+step<=min(snapshot,int(response['time'])) and int(x[0])<=end])
+                        if not page:
+                            exhausted=True; break
+                        # Do not silently bridge missing candles. Keep only the
+                        # latest contiguous segment, and report its actual size.
+                        if rows and int(page[-1][0])+step!=int(rows[0][0]):
+                            exhausted=True; break
+                        cut=0
+                        for j in range(len(page)-1,0,-1):
+                            if int(page[j][0])-int(page[j-1][0])!=step:
+                                cut=j; exhausted=True; break
+                        page=page[cut:]
+                        rows=page+rows
+                        end=int(page[0][0])-1
+                        if STOP.wait(.15): return
+                    if len(rows)<301: raise RuntimeError('Za mało ciągłych danych OHLCV do testu')
+                    reports={}
+                    for name in NAMES:
+                        key=f'{name}-{interval}'
+                        with BT_LOCK:
+                            BT_PROGRESS[key]=dict(status='running',message=f'Analiza {len(rows)} świec')
+                        raw,opened=bt_replay(name,rows,interval)
+                        reports[key]=bt_report(raw,opened,rows,interval)
+                        with BT_LOCK:
+                            BT_RESULTS[key]=reports[key]
+                            BT_PROGRESS[key]=dict(status='running',message=f'Znaleziono {len(raw)} zamkniętych transakcji')
+                    if all(v['stats']['count']>=BT_TARGET for v in reports.values()) or exhausted or len(rows)>=BT_LIMIT:
+                        with BT_LOCK:
+                            for key,value in reports.items():
+                                count=value['stats']['count']
+                                BT_PROGRESS[key]=dict(status='ready' if count>=BT_TARGET else 'partial',
+                                    message=f'{count}/{BT_TARGET} transakcji; {len(rows)} świec')
+                        break
+                    desired=min(BT_LIMIT,desired*2)
+            except Exception as error:
+                bt_status(interval,'error',str(error))
+    finally:
+        with BT_LOCK: BT_RUNNING=False
+
+
+def launch_backtests():
+    global BT_RUNNING
+    with BT_LOCK:
+        if BT_RUNNING: return False
+        BT_RUNNING=True; BT_RESULTS.clear(); BT_PROGRESS.clear()
+        for name in NAMES:
+            for i in (1,5):
+                BT_PROGRESS[f'{name}-{i}']=dict(status='queued',message='Oczekuje na test')
+    threading.Thread(target=bt_run,daemon=True,name='historical-backtest').start()
+    return True
+
+
+def bt_thumbnails():
+    with BT_LOCK:
+        return {key:dict(**status,stats=BT_RESULTS[key]['stats'],curve=BT_RESULTS[key]['curve'])
+                if key in BT_RESULTS else status.copy() for key,status in BT_PROGRESS.items()}
+
+
 # BACKGROUND WORKER: periodically retrieve public market data and update all simulated wallets.
 def worker():
     # Cache historical candles independently of the more frequent ticker requests; force the initial candle fetch.
@@ -321,6 +644,7 @@ def worker():
 async def lifespan(app):
     # Reset the stop event and launch a daemon worker thread.
     STOP.clear(); t=threading.Thread(target=worker,daemon=True); t.start()
+    launch_backtests()
     # Yield control so FastAPI can serve requests while the worker runs.
     yield
     # Signal the worker to stop and wait up to one second for it to finish.
@@ -378,7 +702,21 @@ def state():
             # Expose status, equity, trade count, wins, drawdown percent, profit factor (gross profit / gross loss), position and last 20 trades. PF is None when there are no losses.
             out[k]=dict(status=p['status'], equity=value, trades=len(h), wins=wins, dd=p['dd']*100, pf=gain/loss if loss else None, position=p['pos'], history=h[-20:])
         # Return the market snapshot and wallet statistics as JSON.
-        return dict(market=market.copy(),wallets=out)
+        return dict(market=market.copy(),wallets=out,backtests=bt_thumbnails())
+
+
+# Read a historical report or manually refresh the frozen historical snapshot.
+@app.get('/backtests/{key}')
+def historical_report(key:str):
+    if key not in wallets: raise HTTPException(404,'Unknown wallet')
+    with BT_LOCK:
+        return dict(progress=BT_PROGRESS.get(key,dict(status='queued',message='Oczekuje')),
+                    report=BT_RESULTS.get(key))
+
+
+@app.post('/backtests/run')
+def historical_refresh():
+    return dict(started=launch_backtests())
 
 
 # DASHBOARD: responsive cards, embedded educational artwork, OHLCV chart and color-coded wallet statistics.
@@ -1407,24 +1745,29 @@ figure{margin:0;min-width:0}figcaption{margin-top:8px;font-size:12px;color:var(-
 .wallets{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}.wallet{background:#0d1829;border:1px solid var(--line);border-radius:12px;padding:13px;min-width:0}.wallet-head{margin-bottom:12px}.wallet-head h3{font-size:17px}.metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.metric{background:#152236;border-radius:8px;padding:9px;min-width:0}.metric span{display:block;color:var(--muted);font-size:11px}.metric strong{display:block;font-size:clamp(14px,1.6vw,20px);overflow-wrap:anywhere}
 .position{margin-top:12px;border:1px solid var(--line);padding:10px;border-radius:9px}.position .levels{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:8px;font-size:12px}.levels b{display:block;overflow-wrap:anywhere}.history-title{margin-top:14px}.history{margin-top:6px;font-size:12px}.trade{border-top:1px solid var(--line);padding:7px 0;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px}.trade span{overflow-wrap:anywhere}.trade strong{text-align:right}.foot{font-size:12px;color:var(--muted)}
 @media(max-width:1100px){.wallets{grid-template-columns:1fr}}@media(max-width:720px){main{padding:12px}.panel,.strategy{padding:12px}.strategy-body{grid-template-columns:1fr}.strategy-art{max-width:370px}.wallets{grid-template-columns:1fr}}
+.strategy-art.multi{background-image:none;background-color:#0b1525;display:grid;place-items:center;aspect-ratio:400/320}
+.strategy-art.multi svg{width:100%;height:auto}.bt-thumb{width:100%;margin-top:12px;text-align:left;background:#101e31;border-color:#344760;display:block}.bt-thumb svg{width:100%;height:38px;display:block;margin:4px 0}.bt-thumb small{display:block}.bt-thumb strong{display:block}
+dialog{background:#131e30;color:var(--text);border:1px solid #41536d;border-radius:16px;width:min(1100px,96vw);max-height:92vh;padding:18px;overflow:auto}dialog::backdrop{background:#000b}.bt-report svg{display:block;width:100%;height:auto;background:#0b1525;border-radius:10px}.bt-table{overflow:auto;max-height:360px;margin-top:12px}.bt-table table{border-collapse:collapse;width:100%;font-size:12px;white-space:nowrap}.bt-table th,.bt-table td{padding:7px 10px;text-align:right;border-bottom:1px solid var(--line)}.bt-table th{position:sticky;top:0;background:#202e43}.bt-table th:first-child,.bt-table td:first-child{text-align:left}
 </style>
 </head>
 <body>
 <main>
-<header><div class="eyebrow">Paper trading / BTCUSDT SPOT quotes / LONG + SHORT</div><h1>Automatyczny Skalper <small>v0.1.2</small></h1><p class="muted">Symulacja LONG / SHORT • 6 niezależnych portfeli • bez prawdziwych zleceń</p></header>
+<header><div class="eyebrow">Paper trading / BTCUSDT SPOT quotes / LONG + SHORT</div><h1>Automatyczny Skalper <small>v0.1.3</small></h1><p class="muted">Symulacja LONG / SHORT • 8 niezależnych portfeli • bez prawdziwych zleceń</p></header>
 <section class="panel">
 <div class="head"><h2>BTC / USDT</h2><span id="market-status" class="pill neutral">Oczekiwanie na dane</span></div>
 <div class="market"><div class="quote"><small>Bid / sprzedaż</small><strong id="bid" class="neg">—</strong></div><div class="quote"><small>Ask / zakup</small><strong id="ask" class="pos">—</strong></div><div class="quote"><small>Spread</small><strong id="spread">—</strong></div><small id="quote-time"></small></div>
 <div class="chart-controls">
 <label>Interwał <select id="chart-interval"><option value="1">1m</option><option value="5">5m</option></select></label>
-<label>Pozycje <select id="chart-strategy"><option value="ema">EMA Pullback</option><option value="bb">Bollinger + RSI</option><option value="vol">Volume Breakout</option></select></label>
+<label>Pozycje <select id="chart-strategy"><option value="ema">EMA Pullback</option><option value="bb">Bollinger + RSI</option><option value="vol">Volume Breakout</option><option value="multi">Multi-Indicator Trend</option></select></label>
 <label>Świece <input id="chart-count" type="range" min="20" max="100" value="60" step="5"><span id="chart-count-label">60</span></label>
 <label>Przesunięcie <input id="chart-offset" type="range" min="0" max="40" value="0" step="1"><span id="chart-offset-label">0</span></label>
 </div>
 <div class="chart-wrap"><svg id="chart" viewBox="0 0 1000 390" role="img" aria-label="Wykres świecowy BTC USDT i wolumen"></svg></div>
 <div class="legend"><span class="pos">■ Wzrost / LONG</span><span class="neg">■ Spadek / SHORT / SL</span><span class="info">◆ Wyjście</span><span class="warn">— Cena wejścia</span><span class="pos">— TP</span><span>Wolumen • do 100 zamkniętych świec • znaczniki wybranej strategii</span></div>
 </section>
+<section class="panel"><div class="head"><div><h2>Backtesting historyczny</h2><p class="muted">Ostatnie 100 zamkniętych transakcji każdego portfela. Kliknij miniaturę pod jego statystykami.</p></div><button id="bt-run" type="button">Przelicz ponownie</button></div><small id="bt-run-status">Test startuje automatycznie. Wyniki nie zmieniają portfeli live.</small></section>
 <div id="cards"></div>
+<dialog id="bt-dialog"><div class="head"><h2 id="bt-title">Raport historyczny</h2><button id="bt-close" type="button">Zamknij ×</button></div><p id="bt-message" class="muted"></p><div id="bt-report" class="bt-report"></div><div class="controls"><button id="bt-download" type="button" disabled>Zapisz grafikę SVG</button></div><div id="bt-table" class="bt-table"></div></dialog>
 <p class="foot">Dane SPOT z publicznego API Bybit. Shorty są wyłącznie syntetyczne, bez dźwigni, finansowania, pożyczek i likwidacji giełdowej. Wyniki symulacji uwzględniają modelowane koszty, ale nie gwarantują wyników rzeczywistego handlu. Zatrzymanie serwera zatrzymuje aktualizację i wykonywanie strategii.</p>
 </main>
 <script>
@@ -1432,7 +1775,8 @@ figure{margin:0;min-width:0}figcaption{margin-top:8px;font-size:12px;color:var(-
 const strategies={
  ema:{name:'EMA Pullback',color:'#60a5fa',desc:'Korekta w trendzie wzrostowym lub spadkowym',note:'Rycina LONG; SHORT odwraca warunki. SL: minimum/ maksimum 5 świec z buforem 0,1 ATR. TP: 1,5R przed kosztami.'},
  bb:{name:'Bollinger + RSI',color:'#c084fc',desc:'Powrót ceny do średniej',note:'Rycina LONG; SHORT: powrót znad górnej wstęgi i RSI w dół przez 70. TP: stała środkowa wstęga. SL: minimum/maksimum 5 świec z buforem 0,1 ATR.'},
- vol:{name:'Volume Breakout',color:'#4ade80',desc:'Wybicie z konsolidacji na wolumenie',note:'Rycina LONG; SHORT: wybicie poniżej minimum zakresu. SL: poziom wybicia z buforem 0,5 ATR w przeciwnym kierunku. TP: 2R przed kosztami.'}
+ vol:{name:'Volume Breakout',color:'#4ade80',desc:'Wybicie z konsolidacji na wolumenie',note:'Rycina LONG; SHORT: wybicie poniżej minimum zakresu. SL: poziom wybicia z buforem 0,5 ATR w przeciwnym kierunku. TP: 2R przed kosztami.'},
+ multi:{name:'Multi-Indicator Trend',color:'#fbbf24',desc:'EMA 200 / SSL Hybrid / QQE MOD / MACD',note:'Pierwsza świeca pełnej zgodności czterech filtrów. SL: HMA 60 z buforem 0,1 ATR; TP: 2R. Historyczne ustawienia użytych części wskaźników Mihkel00, bez pełnego portu Pine.'}
 };
 const $=id=>document.getElementById(id);
 const num=(n,d=2)=>typeof n==='number'&&Number.isFinite(n)?n.toLocaleString('pl-PL',{minimumFractionDigits:d,maximumFractionDigits:d}):'—';
@@ -1442,9 +1786,11 @@ const safe=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'
 const statusNames={active:'AKTYWNA',off:'WYŁĄCZONA',stopping:'ZATRZYMYWANIE'};
 const statusColors={active:'pos',off:'neutral',stopping:'warn'};
 let latest=null,loading=false;
+// An original compact schematic for the new strategy, separate from the three existing images.
+const multiArt='<svg viewBox="0 0 300 230" role="img" aria-label="Schemat potwierdzenia czterech wskaźników"><rect width="300" height="230" fill="#0b1525"/><g stroke="#24344a"><path d="M12 30H288M12 70H288M12 110H288M12 150H288M12 190H288"/></g><path d="M12 125 Q145 120 288 80" fill="none" stroke="#fbbf24" stroke-width="2"/><path d="M12 108 Q70 114 105 93 T288 46" fill="none" stroke="#60a5fa" stroke-width="2"/><path d="M12 98L38 110 64 85 90 105 116 74 142 83 168 48 194 58 220 32 246 39 288 15" fill="none" stroke="#4ade80" stroke-width="2.5"/><path d="M10 151H290M10 194H290" stroke="#64748b"/><g fill="#60a5fa"><rect x="142" y="139" width="12" height="12"/><rect x="168" y="132" width="12" height="19"/><rect x="194" y="125" width="12" height="26"/><rect x="220" y="130" width="12" height="21"/><rect x="246" y="122" width="12" height="29"/></g><path d="M12 205 Q85 214 142 186 T288 170" fill="none" stroke="#60a5fa" stroke-width="2"/><path d="M12 205 Q100 208 142 195 T288 183" fill="none" stroke="#fbbf24" stroke-width="2"/><path d="M168 25V216" stroke="#4ade80" stroke-dasharray="4 4"/><g fill="#e7edf6" font-size="10"><text x="15" y="120">EMA 200</text><text x="15" y="75">SSL</text><text x="15" y="145">QQE</text><text x="15" y="190">MACD</text><text x="175" y="24">LONG</text></g></svg>';
 // Build static card shells once so controls retain their selection during refresh.
 for(const [id,s] of Object.entries(strategies)){
- $('cards').insertAdjacentHTML('beforeend','<section class="strategy" style="--accent:'+s.color+'"><div class="head"><div><div class="strategy-title"><span class="strategy-dot"></span><h2>'+s.name+'</h2></div><small>'+s.desc+'</small></div><div class="controls"><select id="'+id+'" aria-label="Interwał strategii"><option value="both">1m + 5m</option><option value="1">1m</option><option value="5">5m</option></select><button type="button" class="start" data-strategy="'+id+'" data-action="start">START</button><button type="button" class="stop" data-strategy="'+id+'" data-action="stop">STOP</button></div></div><div class="strategy-body"><figure><div class="strategy-art '+id+'" role="img" aria-label="Schemat strategii '+s.name+'"></div><figcaption>Schemat poglądowy. '+s.note+'</figcaption></figure><div class="wallets"><article class="wallet" id="'+id+'-1">1m • oczekiwanie na dane</article><article class="wallet" id="'+id+'-5">5m • oczekiwanie na dane</article></div></div></section>');
+ $('cards').insertAdjacentHTML('beforeend','<section class="strategy" style="--accent:'+s.color+'"><div class="head"><div><div class="strategy-title"><span class="strategy-dot"></span><h2>'+s.name+'</h2></div><small>'+s.desc+'</small></div><div class="controls"><select id="'+id+'" aria-label="Interwał strategii"><option value="both">1m + 5m</option><option value="1">1m</option><option value="5">5m</option></select><button type="button" class="start" data-strategy="'+id+'" data-action="start">START</button><button type="button" class="stop" data-strategy="'+id+'" data-action="stop">STOP</button></div></div><div class="strategy-body"><figure><div class="strategy-art '+id+'" role="img" aria-label="Schemat strategii '+s.name+'">'+(id==='multi'?multiArt:'')+'</div><figcaption>Schemat poglądowy. '+s.note+'</figcaption></figure><div class="wallets"><article class="wallet" id="'+id+'-1">1m • oczekiwanie na dane</article><article class="wallet" id="'+id+'-5">5m • oczekiwanie na dane</article></div></div></section>');
 }
 // Send a control command only to the chosen strategy and timeframe.
 for(const button of document.querySelectorAll('[data-action]')){
@@ -1466,8 +1812,112 @@ function renderWallet(key,p){
  const q=p.position;
  const position=q?'<div class="position"><strong class="'+(q.side==='SHORT'?'neg':'pos')+'">● '+(q.side==='SHORT'?'SHORT':'LONG')+'</strong><div class="levels"><div><small>Wejście</small><b>'+num(q.entry)+'</b></div><div class="neg"><small>Stop Loss</small><b>'+num(q.sl)+'</b></div><div class="pos"><small>Take Profit</small><b>'+num(q.tp)+'</b></div></div><small>Ilość: '+num(q.qty,8)+' BTC</small></div>':'<div class="position muted">Brak otwartej pozycji</div>';
  const history=p.history.slice(-5).reverse().map(t=>'<div class="trade"><span>'+safe(new Date(t.closed*1000).toLocaleString('pl-PL'))+' · '+(t.side==='SHORT'?'SHORT':'LONG')+' · '+safe(t.reason)+'</span><strong class="'+tone(t.pnl)+'">'+signed(t.pnl)+' USDT</strong></div>').join('');
- $(key).innerHTML='<div class="wallet-head"><h3>'+key.split('-')[1]+' min</h3><span class="pill '+(statusColors[p.status]||'neutral')+'">'+safe(statusNames[p.status]||p.status)+'</span></div><div class="metrics">'+metric('Kapitał / USDT',num(p.equity))+metric('P/L / USDT',signed(pl),tone(pl))+metric('Zamknięte transakcje',num(p.trades,0))+metric('Skuteczność',win==null?'—':num(win)+'%')+metric('Maks. drawdown',num(p.dd)+'%',p.dd>0?'neg':'neutral')+metric('Profit Factor',num(p.pf),p.pf==null?'neutral':p.pf>1?'pos':p.pf<1?'neg':'neutral')+'</div>'+position+'<h3 class="history-title">Ostatnie transakcje</h3><div class="history">'+(history||'<span class="muted">Brak zamkniętych transakcji</span>')+'</div>';
+ $(key).innerHTML='<div class="wallet-head"><h3>'+key.split('-')[1]+' min</h3><span class="pill '+(statusColors[p.status]||'neutral')+'">'+safe(statusNames[p.status]||p.status)+'</span></div><div class="metrics">'+metric('Kapitał / USDT',num(p.equity))+metric('P/L / USDT',signed(pl),tone(pl))+metric('Zamknięte transakcje',num(p.trades,0))+metric('Skuteczność',win==null?'—':num(win)+'%')+metric('Maks. drawdown',num(p.dd)+'%',p.dd>0?'neg':'neutral')+metric('Profit Factor',num(p.pf),p.pf==null?'neutral':p.pf>1?'pos':p.pf<1?'neg':'neutral')+'</div>'+position+'<h3 class="history-title">Ostatnie transakcje</h3><div class="history">'+(history||'<span class="muted">Brak zamkniętych transakcji</span>')+'</div>'+btThumbnail(key);
 }
+// Historical report: each wallet has a clickable sparkline and a large SVG infographic.
+let btKey=null,btLoading=false,btLastSignature='';
+const btDate=t=>t==null?'—':new Date(t*1000).toLocaleString('pl-PL');
+const btFmt=(v,d=2)=>num(v,d);
+function btLine(values,x,y,w,h){
+ if(!values||values.length<2)return '';
+ const lo=Math.min(...values),hi=Math.max(...values),span=hi-lo||1;
+ return values.map((v,i)=>(x+i*w/(values.length-1)).toFixed(2)+','+(y+h-(v-lo)/span*h).toFixed(2)).join(' ');
+}
+function btThumbnail(key){
+ const item=latest?.backtests?.[key],s=item?.stats;
+ const color=s&&s.net>=0?'#4ade80':'#fb7185';
+ const graph=s?'<svg viewBox="0 0 200 38" aria-hidden="true"><polyline points="'+btLine(item.curve,2,3,196,32)+'" fill="none" stroke="'+color+'" stroke-width="2"/></svg>':'';
+ return '<button class="bt-thumb" type="button" data-bt="'+safe(key)+'"><small>BACKTEST • '+safe(key.split('-')[1])+'m</small>'+graph+'<strong class="'+(s?tone(s.net):'neutral')+'">'+(s?s.count+'/100 · '+signed(s.net)+' USDT':'Raport 100 transakcji')+'</strong><small>'+safe(item?.message||'Oczekuje na test')+' · Otwórz raport ↗</small></button>';
+}
+function btGraphic(report,key){
+ const s=report.stats, trades=report.trades, width=1000;
+ const esc=safe, txt=(x,y,v,size=13,color='#e7edf6',weight=400)=>'<text x="'+x+'" y="'+y+'" font-size="'+size+'" fill="'+color+'" font-weight="'+weight+'">'+esc(v)+'</text>';
+ const rect=(x,y,w,h)=>'<rect x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" rx="8" fill="#152236"/>';
+ const usd=v=>btFmt(v)+' USDT',pct=v=>btFmt(v)+'%',digits=v=>btFmt(v,0);
+ const metrics=[
+ ['Kapitał końcowy',usd(s.capital)],['Wynik netto',usd(s.net)],['Stopa zwrotu',pct(s.roi)],['Skuteczność',pct(s.win_rate)],
+ ['Profit factor',s.pf_infinite?'∞':btFmt(s.pf)],['Maks. DD (zamkn.)',pct(s.dd)],['Wygrane / przegrane',s.wins+' / '+s.losses],['Bez wyniku',digits(s.flat)],
+ ['Zysk z wygranych',usd(s.gain)],['Strata z przegranych',usd(s.loss)],['Śr. wynik',usd(s.avg)],['Mediana wyniku',usd(s.median)],
+ ['Najlepsza',usd(s.best)],['Najgorsza',usd(s.worst)],['Śr. wygrana',usd(s.avg_win)],['Śr. strata',usd(s.avg_loss)],
+ ['Payoff ratio',btFmt(s.payoff)],['Śr. R netto',btFmt(s.avg_r)],['Odch. zwrotu / trade',pct(s.std_return)],['Recovery factor',btFmt(s.recovery)],
+ ['DD kwotowy',usd(s.dd_cash)],['Seria wygranych',digits(s.max_wins)],['Seria przegranych',digits(s.max_losses)],['Transakcje / godz.',btFmt(s.per_hour)],
+ ['Prowizje',usd(s.fees)],['Spread + poślizg',usd(s.price_cost)],['Wynik przed kosztami',usd(s.gross)],['Ekspozycja',pct(s.exposure)],
+ ['Śr. czas / min',btFmt(s.avg_min)],['Mediana / min',btFmt(s.median_min)],['Maks. czas / min',btFmt(s.max_min)],['TP / SL',s.tp+' / '+s.sl],
+ ['LONG · liczba',digits(s.long_count)],['LONG · netto',usd(s.long_net)],['LONG · trafność',pct(s.long_win_rate)],['SHORT · liczba',digits(s.short_count)],
+ ['SHORT · netto',usd(s.short_net)],['SHORT · trafność',pct(s.short_win_rate)],['SL i TP w świecy',digits(s.ambiguous)],['Buy & hold brutto',pct(s.buy_hold)]
+ ];
+ const rows=Math.ceil(metrics.length/4), chartsY=120+rows*58, height=chartsY+485;
+ let svg='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 '+width+' '+height+'" font-family="system-ui, sans-serif" role="img" aria-label="Raport backtestu"><rect width="'+width+'" height="'+height+'" fill="#0b1525" rx="12"/>';
+ svg+=txt(20,30,strategies[key.split('-')[0]].name+' / '+key.split('-')[1]+'m',23,'#e7edf6',700);
+ svg+=txt(20,53,'BTC/USDT • '+s.count+'/100 zamkniętych transakcji • początek: 1000 USDT • '+s.candles+' świec',13,'#a0aec3');
+ svg+=txt(20,74,'Okres transakcji: '+btDate(s.first)+' — '+btDate(s.last),13,'#a0aec3');
+ svg+=txt(20,94,'Zakres danych: '+btDate(s.scan_start)+' — '+btDate(s.scan_end),12,'#a0aec3');
+ metrics.forEach(([label,value],i)=>{const x=20+(i%4)*242,y=112+Math.floor(i/4)*58;svg+=rect(x,y,232,51)+txt(x+9,y+16,label,11,'#a0aec3')+txt(x+9,y+37,value,17,i===1||i===2?(s.net>=0?'#4ade80':'#fb7185'):'#e7edf6',650)});
+ const chart=(vals,y,label,color,unit)=>{
+  if(vals.length<2)return txt(20,y+20,label+' — brak danych',15);
+  const x=85,w=890,h=105,lo=Math.min(...vals),hi=Math.max(...vals),span=hi-lo||1;
+  let out=txt(20,y+15,label,15,'#e7edf6',650);
+  for(let j=0;j<=2;j++){const yy=y+32+j*h/2;out+='<path d="M'+x+' '+yy+'H'+(x+w)+'" stroke="#2a3a51"/>'+txt(5,yy+4,btFmt(hi-j*(hi-lo)/2)+unit,10,'#a0aec3')}
+  out+='<polyline points="'+btLine(vals,x,y+32,w,h)+'" fill="none" stroke="'+color+'" stroke-width="2"/>';
+  return out+txt(x,y+151,'0',10,'#a0aec3')+txt(x+w-24,y+151,String(s.count),10,'#a0aec3');
+ };
+ svg+=chart(report.curve,chartsY,'Kapitał po zamknięciu transakcji / USDT','#60a5fa','');
+ svg+=chart(report.drawdown,chartsY+157,'Obsunięcie kapitału od szczytu / %','#fb7185','%');
+ const yy=chartsY+315;
+ svg+=txt(20,yy+15,'Wyniki poszczególnych transakcji / USDT',15,'#e7edf6',650);
+ const max=Math.max(.01,...trades.map(t=>Math.abs(t.pnl)));
+ svg+='<path d="M85 '+(yy+72)+'H975" stroke="#64748b"/>';
+ trades.forEach((t,i)=>{const step=890/Math.max(1,trades.length),h=Math.abs(t.pnl)/max*43;svg+='<rect x="'+(85+i*step)+'" y="'+(t.pnl>=0?yy+72-h:yy+72)+'" width="'+Math.max(1,step-1)+'" height="'+Math.max(.5,h)+'" fill="'+(t.pnl>=0?'#4ade80':'#fb7185')+'"/>'});
+ svg+=txt(20,yy+36,'+'+btFmt(max),10,'#a0aec3')+txt(20,yy+115,'−'+btFmt(max),10,'#a0aec3');
+ svg+=txt(20,height-38,'Model: 25% gotówki / pozycję; 0,1% prowizji i 0,02% poślizgu na stronę; spread 0,01% (założenie).',12,'#a0aec3');
+ svg+=txt(20,height-20,'OHLCV: wejście na następnym otwarciu, SL przed TP przy konflikcie; otwarta pozycja '+(s.open_excluded?'pominięta':'brak')+'. DD po zamknięciach.',12,'#a0aec3');
+ return svg+'</svg>';
+}
+async function loadBt(){
+ if(!btKey||btLoading)return;
+ const key=btKey;btLoading=true;
+ try{
+  const response=await fetch('/backtests/'+key,{cache:'no-store'});
+  if(!response.ok)throw Error('HTTP '+response.status);
+  const data=await response.json();if(key!==btKey)return;
+  $('bt-message').textContent=data.progress.message+(data.progress.status==='ready'?' · Gotowe':data.progress.status==='partial'?' · Niepełna próbka':data.progress.status==='error'?' · Błąd':' · Test trwa');
+  const signature=JSON.stringify(data.report);
+  if(signature===btLastSignature)return;
+  btLastSignature=signature;
+  $('bt-download').disabled=!data.report;
+  $('bt-report').innerHTML=data.report?btGraphic(data.report,key):'';
+  if(!data.report){$('bt-table').innerHTML='';return}
+  const header=['#','Kierunek','Otwarcie','Zamknięcie','Wejście','Wyjście','SL','TP','Ilość BTC','Powód','Prowizja','Spread/poślizg','R netto','P/L USDT','Kapitał'];
+  const body=data.report.trades.map((t,i)=>{
+   const cells=[i+1,t.side,btDate(t.opened),btDate(t.closed),btFmt(t.entry),btFmt(t.exit),btFmt(t.sl),btFmt(t.tp),btFmt(t.qty,8),t.reason+(t.ambiguous?'*':''),btFmt(t.fees),btFmt(t.price_cost),btFmt(t.r),signed(t.pnl),btFmt(t.equity)];
+   return '<tr>'+cells.map((v,j)=>'<td'+(j===13?' class="'+tone(t.pnl)+'"':'')+'>'+safe(v)+'</td>').join('')+'</tr>';
+  }).join('');
+  $('bt-table').innerHTML='<h3>Lista transakcji</h3><table><thead><tr>'+header.map(h=>'<th>'+safe(h)+'</th>').join('')+'</tr></thead><tbody>'+body+'</tbody></table><small>* SL oraz TP w tej samej świecy; przyjęto SL.</small>';
+ }catch(error){if(key===btKey)$('bt-message').textContent='Błąd raportu: '+error.message}
+ finally{btLoading=false}
+}
+$('cards').addEventListener('click',event=>{
+ const button=event.target.closest('[data-bt]');if(!button)return;
+ btKey=button.dataset.bt;btLastSignature='';
+ $('bt-title').textContent='Backtest · '+strategies[btKey.split('-')[0]].name+' · '+btKey.split('-')[1]+'m';
+ $('bt-report').innerHTML='';$('bt-table').innerHTML='';$('bt-message').textContent='Odczyt raportu';$('bt-download').disabled=true;
+ if(!$('bt-dialog').open)$('bt-dialog').showModal();loadBt();
+});
+$('bt-close').addEventListener('click',()=>$('bt-dialog').close());
+$('bt-dialog').addEventListener('close',()=>{btKey=null;btLastSignature=''});
+$('bt-download').addEventListener('click',()=>{
+ const svg=$('bt-report').querySelector('svg');if(!svg)return;
+ const url=URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(svg)],{type:'image/svg+xml;charset=utf-8'}));
+ const a=document.createElement('a');a.href=url;a.download='backtest-'+btKey+'.svg';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+});
+$('bt-run').addEventListener('click',async()=>{
+ $('bt-run').disabled=true;
+ try{const response=await fetch('/backtests/run',{method:'POST'});if(!response.ok)throw Error('HTTP '+response.status);await response.json();await refresh()}
+ catch(error){$('bt-run-status').textContent=error.message}
+ finally{$('bt-run').disabled=false}
+});
+setInterval(loadBt,2000);
+
 // Draw closed OHLCV candles, volume, selected wallet trade markers and fixed protective levels.
 function drawChart(){
  const tf=$('chart-interval').value, sid=$('chart-strategy').value;
@@ -1537,6 +1987,10 @@ async function refresh(){
   const status=$('market-status');
   status.textContent=m.error?'Błąd danych: '+m.error:stale?'Dane nieaktualne':'● Dane aktywne';
   status.className='pill '+(m.error?'neg':stale?'warn':'pos');
+  const tests=Object.values(latest.backtests||{});
+  const busy=tests.some(t=>t.status==='running'||t.status==='queued');
+  $('bt-run').disabled=busy;
+  $('bt-run-status').textContent=tests.length?tests.filter(t=>t.status==='ready').length+'/'+tests.length+' pełnych raportów · '+(busy?'testy trwają':tests.some(t=>t.status==='error')?'sprawdź błędy w raportach':'obliczenia zakończone'):'Oczekiwanie na test';
   for(const [key,p] of Object.entries(latest.wallets))renderWallet(key,p);
   drawChart();
  }catch(error){
